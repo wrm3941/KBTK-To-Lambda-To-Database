@@ -1,0 +1,36 @@
+# Production Requirements (Optimized for Lambda)
+# Size-optimized version removing development dependencies
+
+# Database (Required)
+psycopg2-binary==2.9.9
+SQLAlchemy==2.0.23
+
+# Data Processing (Required)  
+pandas==2.1.4
+numpy>=1.26.0
+python-dateutil==2.8.2
+
+# HTTP and JSON (Required)
+requests==2.31.0
+urllib3==2.0.7
+
+# Validation and Schemas (Required)
+jsonschema==4.20.0
+pydantic==2.5.2
+
+# Configuration (Required)
+python-dotenv==1.0.0
+
+# Monitoring and Logging (Required)
+structlog==23.2.0
+
+# AWS SDK - REMOVED (Lambda runtime provides these)
+# boto3==1.34.144      # Provided by Lambda runtime
+# botocore==1.34.144   # Provided by Lambda runtime
+
+# Development/Testing - REMOVED for production
+# pytest==7.4.3        # Only for testing - removed
+# pytest-mock==3.12.0  # Only for testing - removed  
+# moto==4.2.14         # Only for testing - removed (51MB!)
+# black==23.12.1       # Only for development - removed
+# flake8==6.1.0        # Only for development - removed

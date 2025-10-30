@@ -1,0 +1,38 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "development"
+  },
+  {
+    "ParameterKey": "DBHost",
+    "ParameterValue": "localhost"
+  },
+  {
+    "ParameterKey": "DBPort",
+    "ParameterValue": "5432"
+  },
+  {
+    "ParameterKey": "DBName",
+    "ParameterValue": "kobo_pipeline_dev"
+  },
+  {
+    "ParameterKey": "DBUsername",
+    "ParameterValue": "postgres"
+  },
+  {
+    "ParameterKey": "DBPassword",
+    "ParameterValue": "CHANGE_ME_IN_PRODUCTION"
+  },
+  {
+    "ParameterKey": "KoboApiUrl",
+    "ParameterValue": "https://kf.kobotoolbox.org/api/v2/"
+  },
+  {
+    "ParameterKey": "KoboUsername",
+    "ParameterValue": "your_kobo_username"
+  },
+  {
+    "ParameterKey": "KoboPassword",
+    "ParameterValue": "your_kobo_password"
+  }
+]

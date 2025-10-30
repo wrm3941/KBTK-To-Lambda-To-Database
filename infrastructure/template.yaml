@@ -1,0 +1,465 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Kobo Toolkit to PostgreSQL Data Pipeline'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'development'
+    AllowedValues: ['development', 'staging', 'production']
+    Description: 'Deployment environment'
+  
+  DBHost:
+    Type: String
+    Description: 'PostgreSQL database host'
+  
+  DBPort:
+    Type: Number
+    Default: 5432
+    Description: 'PostgreSQL database port'
+  
+  DBName:
+    Type: String
+    Description: 'PostgreSQL database name'
+  
+  DBUsername:
+    Type: String
+    Description: 'PostgreSQL database username'
+  
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: 'PostgreSQL database password'
+  
+  KoboApiUrl:
+    Type: String
+    Default: 'https://kf.kobotoolbox.org/api/v2/'
+    Description: 'Kobo Toolkit API URL'
+  
+  KoboUsername:
+    Type: String
+    Description: 'Kobo Toolkit username'
+  
+  KoboPassword:
+    Type: String
+    NoEcho: true
+    Description: 'Kobo Toolkit password'
+  
+  # CloudWatch Monitoring Configuration
+  EnableCloudWatchMetrics:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable CloudWatch custom metrics'
+  
+  EnableCloudWatchLogs:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable CloudWatch log streaming'
+  
+  EnableCloudWatchDashboards:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable CloudWatch dashboards'
+  
+  EnableCloudWatchAlarms:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable CloudWatch alarms'
+  
+  EnableDatabaseLogging:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable database audit logging'
+  
+  CloudWatchMetricsNamespace:
+    Type: String
+    Default: 'KoboETL'
+    Description: 'CloudWatch metrics namespace'
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 1024
+    Runtime: python3.9
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        DB_HOST: !Ref DBHost
+        DB_PORT: !Ref DBPort
+        DB_NAME: !Ref DBName
+        DB_USERNAME: !Ref DBUsername
+        DB_PASSWORD: !Ref DBPassword
+        KOBO_API_URL: !Ref KoboApiUrl
+        KOBO_USERNAME: !Ref KoboUsername
+        KOBO_PASSWORD: !Ref KoboPassword
+        LOG_LEVEL: 'INFO'
+        CLOUDWATCH_LOG_GROUP: !Sub '/aws/lambda/kobo-pipeline-${Environment}'
+        # CloudWatch Monitoring Configuration
+        ENABLE_CLOUDWATCH_METRICS: !Ref EnableCloudWatchMetrics
+        ENABLE_CLOUDWATCH_LOGS: !Ref EnableCloudWatchLogs
+        ENABLE_CLOUDWATCH_DASHBOARDS: !Ref EnableCloudWatchDashboards
+        ENABLE_CLOUDWATCH_ALARMS: !Ref EnableCloudWatchAlarms
+        ENABLE_DATABASE_LOGGING: !Ref EnableDatabaseLogging
+        CLOUDWATCH_METRICS_NAMESPACE: !Ref CloudWatchMetricsNamespace
+        BATCH_CLOUDWATCH_METRICS: 'true'
+        CLOUDWATCH_METRICS_BATCH_SIZE: '20'
+        CLOUDWATCH_METRICS_EMIT_INTERVAL: '60'
+
+Resources:
+  # S3 Bucket for file attachments
+  AttachmentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'kobo-pipeline-attachments-${Environment}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt AttachmentProcessorFunction.Arn
+
+  # KMS Key for encryption
+  KMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub 'KMS Key for Kobo Pipeline ${Environment}'
+      KeyPolicy:
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Effect: Allow
+            Principal:
+              Service: 
+                - lambda.amazonaws.com
+                - logs.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+
+  KMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/kobo-pipeline-${Environment}'
+      TargetKeyId: !Ref KMSKey
+
+  # Secrets Manager for sensitive configuration
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'kobo-pipeline-db-${Environment}'
+      Description: 'Database credentials for Kobo Pipeline'
+      SecretString: !Sub |
+        {
+          "username": "${DBUsername}",
+          "password": "${DBPassword}",
+          "host": "${DBHost}",
+          "port": ${DBPort},
+          "dbname": "${DBName}"
+        }
+      KmsKeyId: !Ref KMSKey
+
+  KoboSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'kobo-pipeline-kobo-${Environment}'
+      Description: 'Kobo Toolkit credentials for Pipeline'
+      SecretString: !Sub |
+        {
+          "username": "${KoboUsername}",
+          "password": "${KoboPassword}",
+          "api_url": "${KoboApiUrl}"
+        }
+      KmsKeyId: !Ref KMSKey
+
+  # IAM Role for Lambda functions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'KoboPipelineLambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: KoboPipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DatabaseSecret
+                  - !Ref KoboSecret
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                Resource: !GetAtt KMSKey.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub '${AttachmentsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Ref AttachmentsBucket
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+
+  # SQS Queue for batch processing
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'kobo-pipeline-processing-${Environment}'
+      VisibilityTimeoutSeconds: 900  # 15 minutes
+      MessageRetentionPeriod: 1209600  # 14 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDeadLetterQueue.Arn
+        maxReceiveCount: 3
+      KmsMasterKeyId: !Ref KMSKey
+
+  ProcessingDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'kobo-pipeline-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600  # 14 days
+      KmsMasterKeyId: !Ref KMSKey
+
+  # Main Lambda function for processing Kobo data
+  KoboPipelineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'kobo-pipeline-processor-${Environment}'
+      CodeUri: ../src/
+      Handler: handlers.lambda_handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref AttachmentsBucket
+          KMS_KEY_ID: !Ref KMSKey
+          DB_SECRET_NAME: !Ref DatabaseSecret
+          KOBO_SECRET_NAME: !Ref KoboSecret
+          SQS_QUEUE_URL: !Ref ProcessingQueue
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowCredentials: false
+          AllowMethods:
+            - GET
+            - POST
+            - OPTIONS
+          AllowOrigins:
+            - "*"
+          AllowHeaders:
+            - Content-Type
+            - X-Amz-Date
+            - Authorization
+            - X-Api-Key
+            - X-Kobo-Webhook-Secret
+          ExposeHeaders: []
+          MaxAge: 86400
+      Events:
+        SQSEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ProcessingQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 30
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt ProcessingDeadLetterQueue.Arn
+
+  # Health check Lambda function
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'kobo-pipeline-health-${Environment}'
+      CodeUri: ../src/
+      Handler: handlers.lambda_handler.health_check_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          DB_SECRET_NAME: !Ref DatabaseSecret
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowCredentials: false
+          AllowMethods:
+            - GET
+            - OPTIONS
+          AllowOrigins:
+            - "*"
+          AllowHeaders:
+            - Content-Type
+          MaxAge: 86400
+
+  # Attachment processing Lambda function
+  AttachmentProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'kobo-pipeline-attachments-${Environment}'
+      CodeUri: ../src/
+      Handler: handlers.attachment_handler.process_attachment
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          DB_SECRET_NAME: !Ref DatabaseSecret
+
+  # CloudWatch Log Groups
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/kobo-pipeline-${Environment}'
+      RetentionInDays: 30
+
+  # CloudWatch Dashboard
+  PipelineDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'KoboPipeline-${Environment}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${KoboPipelineFunction}" ],
+                  [ ".", "Errors", ".", "." ],
+                  [ ".", "Duration", ".", "." ]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}",
+                "title": "Lambda Metrics"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/SQS", "NumberOfMessagesSent", "QueueName", "${ProcessingQueue}" ],
+                  [ ".", "NumberOfMessagesReceived", ".", "." ],
+                  [ ".", "ApproximateNumberOfVisibleMessages", ".", "." ]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}",
+                "title": "SQS Metrics"
+              }
+            }
+          ]
+        }
+
+  # CloudWatch Alarms
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'kobo-pipeline-lambda-errors-${Environment}'
+      AlarmDescription: 'Lambda function errors'
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref KoboPipelineFunction
+      TreatMissingData: notBreaching
+
+  QueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'kobo-pipeline-queue-depth-${Environment}'
+      AlarmDescription: 'SQS queue depth alarm'
+      MetricName: ApproximateNumberOfVisibleMessages
+      Namespace: AWS/SQS
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ProcessingQueue.QueueName
+      TreatMissingData: notBreaching
+
+Outputs:
+  WebhookFunctionUrl:
+    Description: 'Lambda Function URL for Kobo webhook'
+    Value: !GetAtt KoboPipelineFunctionUrl.FunctionUrl
+    Export:
+      Name: !Sub '${AWS::StackName}-WebhookUrl'
+
+  HealthCheckFunctionUrl:
+    Description: 'Lambda Function URL for health check'
+    Value: !GetAtt HealthCheckFunctionUrl.FunctionUrl
+    Export:
+      Name: !Sub '${AWS::StackName}-HealthCheckUrl'
+
+  S3Bucket:
+    Description: 'S3 bucket for file attachments'
+    Value: !Ref AttachmentsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-S3Bucket'
+
+  DatabaseSecretArn:
+    Description: 'Database secret ARN'
+    Value: !Ref DatabaseSecret
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseSecret'
+
+  KoboSecretArn:
+    Description: 'Kobo secret ARN'
+    Value: !Ref KoboSecret
+    Export:
+      Name: !Sub '${AWS::StackName}-KoboSecret'

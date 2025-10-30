@@ -1,0 +1,157 @@
+# Deploying Large Lambda Packages (>50MB) - Complete Guide
+
+## Problem: Your Package is 67.1MB
+
+AWS Lambda has the following size limits:
+- **Direct Upload**: 50MB maximum
+- **S3 Upload**: 250MB maximum (unzipped)
+- **With Layers**: 250MB total (function + layers)
+
+Your current package at 67.1MB exceeds the direct upload limit.
+
+## Solution Options
+
+### Option 1: S3 Upload Method (Quick Fix) ⚡
+
+**Pros**: Immediate solution, supports up to 250MB
+**Cons**: Still large package, slower cold starts
+
+#### Steps:
+1. **Create S3 bucket for deployments**:
+```powershell
+# Development
+aws s3 mb s3://kobo-deployments-dev-654654282840 --profile development
+
+# Staging  
+aws s3 mb s3://kobo-deployments-staging-654654282840 --profile staging
+
+# Production
+aws s3 mb s3://kobo-deployments-prod-654654282840 --profile production
+```
+
+2. **Deploy using S3**:
+```powershell
+# Use the deployment script
+.\scripts\deploy-lambda-s3.ps1 -FunctionName kobo-pipeline-dev -S3Bucket kobo-deployments-dev-654654282840 -AwsProfile development
+```
+
+3. **Manual AWS CLI approach**:
+```powershell
+# Upload to S3
+aws s3 cp kobo-pipeline-deployment.zip s3://kobo-deployments-dev-654654282840/lambda/kobo-pipeline-deployment.zip --profile development
+
+# Create/update Lambda function
+aws lambda update-function-code --function-name kobo-pipeline-dev --s3-bucket kobo-deployments-dev-654654282840 --s3-key lambda/kobo-pipeline-deployment.zip --profile development
+```
+
+### Option 2: Lambda Layers (Recommended) 🏆
+
+**Pros**: Faster deployments, better performance, reusable dependencies
+**Cons**: Requires setup, more complex initially
+
+#### Benefits of Layers:
+- **Smaller main package** (<10MB vs 67MB)
+- **Faster cold starts** (less code to load)
+- **Reusable dependencies** across functions
+- **Separate versioning** for code vs dependencies
+- **Direct upload** capability for main function
+
+#### Steps:
+
+1. **Create dependencies layer**:
+```powershell
+# Create layer with all dependencies
+py scripts/create_deployment_package.py --layers-only
+```
+
+2. **Create optimized function package**:
+```powershell
+# Create function package without dependencies
+py scripts/create_deployment_package.py --no-dependencies
+```
+
+3. **Deploy layer**:
+```powershell
+# Upload layer to AWS
+aws lambda publish-layer-version --layer-name kobo-pipeline-dependencies --zip-file fileb://kobo-pipeline-layer.zip --compatible-runtimes python3.9 --profile development
+```
+
+4. **Deploy function with layer**:
+```powershell
+# Create function with layer attached
+aws lambda create-function --function-name kobo-pipeline-dev --runtime python3.9 --role arn:aws:iam::654654282840:role/lambda-execution-role --handler src.handlers.lambda_handler.lambda_handler --zip-file fileb://kobo-pipeline-deployment.zip --layers arn:aws:lambda:us-west-2:654654282840:layer:kobo-pipeline-dependencies:1 --profile development
+```
+
+### Option 3: Package Optimization 🔧
+
+**Pros**: Smaller packages, better performance
+**Cons**: May remove needed dependencies
+
+#### Optimization Strategies:
+
+1. **Remove unnecessary packages**:
+```python
+# Edit requirements.txt - remove development dependencies
+# pytest==7.4.3        # Remove
+# pytest-mock==3.12.0  # Remove  
+# moto==4.2.14         # Remove
+# black==23.12.1       # Remove
+# flake8==6.1.0        # Remove
+```
+
+2. **Use slim package versions**:
+```python
+# Instead of pandas==2.1.4 (heavy)
+# Consider: pandas==2.1.4  # But with --no-deps and manual lightweight deps
+```
+
+3. **Exclude boto3/botocore** (already available in Lambda):
+```python
+# Remove from requirements.txt:
+# boto3==1.34.144     # Lambda runtime provides this
+# botocore==1.34.144  # Lambda runtime provides this  
+```
+
+## Step-by-Step Implementation
+
+### Recommended Approach: Lambda Layers
+
+#### Step 1: Create Optimized Requirements
+
+<function_calls>
+<invoke name="create_file">
+<parameter name="content"># Production Requirements (Optimized for Lambda)
+
+# Database (Required)
+psycopg2-binary==2.9.9
+SQLAlchemy==2.0.23
+
+# Data Processing (Core)
+pandas==2.1.4
+numpy>=1.26.0  # Python 3.12 compatible
+python-dateutil==2.8.2
+
+# HTTP and JSON (Core)
+requests==2.31.0
+urllib3==2.0.7
+
+# Validation and Schemas (Core)  
+jsonschema==4.20.0
+pydantic==2.5.2
+
+# Configuration (Required)
+python-dotenv==1.0.0
+
+# Monitoring and Logging (Required)
+structlog==23.2.0
+
+# AWS SDK (Excluded - provided by Lambda runtime)
+# boto3==1.34.144      # Commented out - Lambda provides
+# botocore==1.34.144   # Commented out - Lambda provides
+
+# Development/Testing (Excluded from production)
+# pytest==7.4.3
+# pytest-mock==3.12.0  
+# moto==4.2.14
+# black==23.12.1
+# flake8==6.1.0
